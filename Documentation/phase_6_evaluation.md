@@ -96,6 +96,30 @@ Each embedding model requires its own FAISS index. The notebook auto-detects whi
 
 **Key result:** Hybrid + Re-ranker is the best configuration at default k=5 for every embedding model tested, surpassing all other combinations including those with HyDE. With `all-MiniLM-L6-v2`: 0.798 MRR, ahead of + Re-ranker alone (0.700 MRR). `bge-small-en-v1.5` reaches the highest MRR of the three models at this configuration, 0.840, ahead of `text-embedding-3-small` (0.821) and MiniLM (0.798).
 
+#### Re-run after the red-team fixes (November 2026)
+
+The red team ([red_team.md](red_team.md)) found two bugs that affect this grid, and notebook cell 14 re-runs the affected configurations:
+
+- **Fix 2 (HyDE + hybrid):** BM25 used to search with the generated hypothesis too. It now searches with the user's query, and only the dense side uses the hypothesis. The hypothesis comes from an LLM and changes between runs. To separate the fix from that randomness, the cell generates one hypothesis per query (`checkpoints/hyde_hypotheses.pkl`) and evaluates both BM25 inputs on the same hypotheses. This is a paired comparison.
+- **Fix 5 (negative reranker scores):** `group_by_song()` stored negative cross-encoder scores as 0.0. The two reranked configurations without HyDE are re-run, and the cell checks that every query keeps its rank. It does, for all 75 queries and all 5 indices, so their hit rate and MRR are unchanged. Only the scores change, which affects `score_distribution.png`: the 5 misses that were drawn at 0.0 for MiniLM Hybrid + Re-ranker are really −9.25 to −0.04.
+
+Hit rate / MRR for the HyDE + hybrid configurations (75 answerable queries, k = 5):
+
+| Index | Configuration | Original grid | BM25 = hypothesis (old code, new hypotheses) | BM25 = query (fixed) |
+|---|---|---|---|---|
+| all-MiniLM-L6-v2 | + HyDE + Hybrid | 0.120 / 0.101 | 0.120 / 0.090 | 0.733 / **0.428** |
+| all-MiniLM-L6-v2 | + HyDE + Hybrid + Re-ranker | 0.133 / 0.133 | 0.160 / 0.147 | 0.773 / **0.747** |
+| bge-small-en-v1.5 | + HyDE + Hybrid | 0.080 / 0.062 | 0.147 / 0.119 | 0.747 / **0.410** |
+| bge-small-en-v1.5 | + HyDE + Hybrid + Re-ranker | 0.107 / 0.098 | 0.160 / 0.138 | 0.800 / **0.773** |
+| MiniLM-noctx | + HyDE + Hybrid | 0.067 / 0.051 | 0.040 / 0.010 | 0.707 / **0.357** |
+| MiniLM-noctx | + HyDE + Hybrid + Re-ranker | 0.040 / 0.033 | 0.093 / 0.071 | 0.760 / **0.740** |
+| bge-noctx | + HyDE + Hybrid | 0.147 / 0.090 | 0.133 / 0.077 | 0.747 / **0.406** |
+| bge-noctx | + HyDE + Hybrid + Re-ranker | 0.187 / 0.170 | 0.187 / 0.153 | 0.800 / **0.780** |
+| text-embedding-3-small | + HyDE + Hybrid | 0.187 / 0.144 | 0.187 / 0.142 | 0.760 / **0.458** |
+| text-embedding-3-small | + HyDE + Hybrid + Re-ranker | 0.213 / 0.213 | 0.240 / 0.233 | 0.800 / **0.780** |
+
+The two left columns are close, so the new hypotheses are no better than the old ones. The whole gain comes from the fix. HyDE is still worse than the same configuration without it on every index, and Hybrid + Re-ranker is still the best configuration everywhere. `all_results.pkl` now holds the fixed results, and the grid before the fixes is kept in `checkpoints/all_results_before_fixes.pkl`. The paired runs are in `checkpoints/after_fixes.pkl`, and the figures from before the fixes are in `thesis/figures/before_fixes/`.
+
 ### Experiment 2: Top-k Sensitivity (Section 3.2)
 
 Sweeps top_k = {3, 5, 10, 20} for Baseline and Baseline + Re-ranker to measure how the number of retrieved results affects retrieval quality.
@@ -209,7 +233,7 @@ The evaluation notebook exercises these configurable parameters of the `QueryPip
 |------|------|-------------|
 | Technique heatmap | `notebooks/technique_heatmap.png` | Heatmap of all metrics across 8 technique combinations |
 | MRR bar chart | `notebooks/mrr_comparison.png` | Horizontal bar chart comparing MRR across all configurations |
-| Score distribution | `notebooks/score_distribution.png` | Histograms of correct vs. incorrect match scores (baseline vs. best) |
+| Score distribution | `notebooks/score_distribution.png` | Histograms of correct vs. incorrect match scores (baseline vs. best). Negative cross-encoder scores are shown as they are since the November 2026 fix; earlier they were drawn at 0.0 |
 | Top-k sensitivity | `notebooks/topk_sensitivity.png` | Line chart of MRR/HR vs. top_k for Baseline and Baseline + Re-ranker |
 | RRF tuning | `notebooks/rrf_tuning.png` | Line chart of MRR vs. rrf_k with Baseline MRR reference line |
 | Fetch-k multiplier | `notebooks/fetchk_multiplier.png` | Line chart of MRR/HR vs. multiplier for Baseline+RR and Hybrid+RR |
@@ -236,7 +260,7 @@ The final section produces:
 
 3. **Contextual embeddings make dense retrieval a strong baseline.** Prepending metadata headers achieves MRR 0.603 with no additional techniques (MiniLM).
 
-4. **HyDE consistently degrades performance (-74% to -91% MRR).** Lyrics queries already contain document-space text, making HyDE's hypotheses redundant or harmful.
+4. **HyDE consistently degrades performance, by how much depends on how much of the original query survives.** Lyrics queries already contain document-space text, making HyDE's hypotheses redundant or harmful. Relative MRR drop against the same configuration without HyDE, over all 5 indices: −69% to −93% when the hypothesis is the only retrieval input (HyDE, HyDE + Re-ranker); −39% to −45% with hybrid search, where BM25 searches with the original query; −5% to −11% with hybrid search and re-ranking, where the cross-encoder also judges against the original query. Before the red-team fix of BM25, the two hybrid configurations dropped by 74% to 96% too.
 
 5. **Hybrid search now helps at every fetch multiplier tested, not only at scale.** On the corrected corpus, Hybrid + Re-ranker (0.798 MRR at the 3x default) already exceeds Baseline + Re-ranker (0.700 MRR) — a reversal of the earlier, pre-corpus-fix finding that hybrid search only paid off at a large (8x) candidate pool. The gap widens further at 8x (0.858 vs 0.798).
 
@@ -303,6 +327,8 @@ The default, lightest re-ranker ties the deeper L-12-v2 model on quality while r
 Breaks down MRR and Hit Rate by query type (direct lyric, semantic, partial recall, ambiguous) for each technique configuration on the default embedding model. Produces pivot tables and a grouped bar chart showing which techniques help which query types.
 
 **Why it matters:** Aggregate metrics can mask important patterns — e.g., hybrid search might excel at direct lyric queries (exact keywords) while hurting semantic queries. Per-type analysis provides actionable insight into when each technique should be enabled.
+
+**Result (all-MiniLM-L6-v2, MRR):** Hybrid + Re-ranker improves mostly the ambiguous (0.352 → 0.667) and semantic (0.566 → 0.728) queries; direct and partial-recall queries start high. Without hybrid search, HyDE hurts every type. After the red-team fix, + HyDE + Hybrid + Re-ranker ties Hybrid + Re-ranker on direct queries (0.895) and is slightly ahead on partial recall (0.921 vs 0.895, one query moving from rank 2 to rank 1), but it is behind on semantic (0.553 vs 0.728) and ambiguous (0.611 vs 0.667) queries.
 
 ### Experiment 10: Latency Profiling (Section 7.7)
 
