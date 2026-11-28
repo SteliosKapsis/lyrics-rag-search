@@ -19,7 +19,7 @@ import streamlit as st
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from pipeline.query import LLMResponse, QueryPipeline, verify_citations  # noqa: E402
+from pipeline.query import LLMResponse, QueryPipeline, cap_quotes, verify_citations  # noqa: E402
 
 
 # Map embedding model names to their index file suffixes
@@ -323,6 +323,8 @@ def main():
     # Best-effort check that each match's cited chunk_index is real and its
     # relevant_lyric plausibly matches that chunk's actual text — see
     # verify_citations' docstring (a fabrication signal, not proof of grounding).
+    if llm_response:
+        llm_response = cap_quotes(llm_response)  # short quotes only (copyright); query() already does this
     citation_checks = (
         verify_citations(llm_response, retrieval_data["retrieval_results"]) if llm_response else []
     )

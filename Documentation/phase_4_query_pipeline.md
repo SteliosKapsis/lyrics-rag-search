@@ -116,7 +116,8 @@ Returns a dict:
     },
     "hyde_hypothesis": "A melancholy ballad drenched in rain imagery, evoking loneliness and quiet longing...",  # or None
     "citation_checks": [
-        {"title": "Easy On Me", "artist": "Adele", "chunk_index": 5, "match_score": 1.0, "verified": True},
+        {"title": "Easy On Me", "artist": "Adele", "chunk_index": 5, "matched_chunk_index": 5,
+         "match_score": 1.0, "verified": True},
     ],
 }
 ```
@@ -148,6 +149,8 @@ Query → [HyDE?] → [Embed] → [Hybrid Retrieve (FAISS+BM25)?] → [Rerank?] 
 
 The hypothesis is generated using the same LLM backend (Anthropic or Ollama) with a dedicated prompt that asks for a 3-5 sentence thematic passage in plain prose, describing the song's emotional tone, key themes, imagery, and feelings — explicitly not actual lyrics or verse lines.
 
+**With hybrid search, only the dense side uses the hypothesis.** BM25 keeps searching with the user's own words (`sparse_query=query` in `_retrieve_step()`), because exact keywords are what BM25 is good at and a generated passage replaces them. Before the red-team fix (November 2026) BM25 also searched with the hypothesis, so an exact lyric such as "there ain't no gold in this river" did not even reach the candidate list (see [red_team.md](red_team.md)).
+
 ### Step 2: Retrieve (Standard or Hybrid)
 
 When **hybrid mode** is enabled (default), retrieval combines two methods:
@@ -163,6 +166,8 @@ score(d) = Σ 1 / (k + rank_i(d))    where k = 60
 
 RRF is a simple, parameter-light fusion technique that doesn't require score normalization. The constant k=60 is the standard default from the original paper, but is now configurable via the `rrf_k` parameter (lower values weight the top-ranked method more heavily).
 
+`retrieve_hybrid(query, ..., sparse_query=None)` takes an optional `sparse_query`: the text BM25 searches with (default: `query`). Only HyDE sets it.
+
 Both methods fetch `fetch_k` candidates before fusing, then the top_k fused results are kept. When re-ranking is enabled, `fetch_k = top_k × fetch_k_multiplier` (default 5x) to give the re-ranker a larger candidate pool. The `fetch_k_multiplier` parameter is configurable — Phase 6 evaluation showed that 8x yields significantly better results than the default 5x.
 
 When hybrid is disabled, only FAISS dense retrieval is used (original behavior).
@@ -177,7 +182,7 @@ The **cross-encoder reranker** (`pipeline/reranker.py`) re-scores each (query, c
 
 ### Step 4: Group by Song
 
-Chunks are grouped by (title, artist) to deduplicate repeated choruses. Songs are ranked by their best score, using cross-encoder score if available, else RRF score (from hybrid retrieval) if available, else the raw FAISS score.
+Chunks are grouped by (title, artist) to deduplicate repeated choruses. Songs are ranked by their best score, using cross-encoder score if available, else RRF score (from hybrid retrieval) if available, else the raw FAISS score. `best_score` starts from −∞, so negative cross-encoder scores are kept as they are (until November 2026 it started from 0.0, which showed every negative score as 0.0).
 
 ### Step 5: Synthesize (Structured, Standard or Streaming) — gated by retrieval confidence
 
@@ -188,7 +193,9 @@ Before calling the LLM at all, `classify_retrieval_outcome(raw_results, abstain_
 
 For the first two cases, the LLM is **never called** — `query()`/`query_stream()` construct `LLMResponse(abstained=True, matches=[], abstain_reason=...)` directly. This is deliberately the cheapest and safest option: there is no way for the LLM to fabricate a match on unpromising input if it's never asked to. Distinguishing "empty" from "low_relevance" (rather than one generic refusal) matters because they're different failure modes — one says retrieval found nothing, the other says retrieval found something but it doesn't look like a real match — and collapsing them destroys the signal needed to diagnose which stage to fix.
 
-**The threshold is not tuned.** `0.3` is a placeholder; a real value requires running the golden set's unanswerable-question subset through the pipeline and sweeping the threshold against the resulting abstention rate. It also mixes metric scales: `cross_encoder_score` (unbounded logit, when reranking ran) takes priority over `rrf_score` (typically ~0.01–0.03, when hybrid ran without reranking) takes priority over raw FAISS cosine `score` (0–1) — the same threshold means something different depending on which of these is actually being compared.
+**Which score is compared:** `relevance_score()` returns the `cross_encoder_score` when reranking ran, otherwise the dense FAISS cosine `score`, which every hybrid result also carries (0.0 for a chunk that only BM25 found). The RRF score is never used for the gate: it is rank-based, so the top result of *any* query gets about 1/61 to 2/61 (0.016 to 0.033 with k = 60). Until the red-team fix it was used, and hybrid search without reranking therefore abstained on every query (0.033 < 0.3).
+
+**The threshold is not tuned.** `0.3` is a placeholder; a real value requires running the golden set's unanswerable-question subset through the pipeline and sweeping the threshold against the resulting abstention rate. It still compares two different scales: an unbounded cross-encoder logit when reranking ran, and a 0–1 cosine otherwise.
 
 Only when the outcome is `"sufficient"` do the grouped results actually get sent to the LLM with the system prompt and user query. Both backends return **structured JSON** conforming to a Pydantic schema, not free text.
 
@@ -218,7 +225,7 @@ Every field carries a `Field(description=...)` — since `RESPONSE_TOOL`'s schem
 
 **Why structured output?** Free-text LLM responses require fragile string parsing to extract song matches, confidence levels, and excerpts. Structured output guarantees the response shape, enables programmatic confidence scoring, and makes the Streamlit display cleaner.
 
-**Anthropic implementation:** Uses tool_use — defines a tool whose `input_schema` matches the Pydantic model. Claude returns structured JSON as the tool call arguments.
+**Anthropic implementation:** Uses tool_use — defines a tool whose `input_schema` matches the Pydantic model. Claude returns structured JSON as the tool call arguments. If those arguments do not validate (a jailbreak made Claude return `abstained: true` with no `matches`), `call_anthropic_structured()` logs a warning and returns an abstention ("The language model returned an incomplete answer, so the system abstained.") instead of raising `ValidationError`.
 
 **Ollama implementation:** Uses the `format` parameter with the Pydantic model's JSON schema (`LLMResponse.model_json_schema()`), which forces Ollama to return conforming JSON.
 
@@ -226,7 +233,14 @@ Every field carries a `Field(description=...)` — since `RESPONSE_TOOL`'s schem
 
 `build_context()` labels each excerpt sent to the LLM with its `chunk_index` (e.g. `[FAISS: 0.812, chunk_index: 5]`), and the system prompt instructs the LLM to cite the `chunk_index` its `relevant_lyric` was drawn from, quoted close to verbatim rather than paraphrased. This turns `relevant_lyric` from an untraceable free-text quote into something bound to a specific, checkable chunk.
 
-`query()` calls `verify_citations(llm_response, grouped_results)` right after synthesis and returns the result as `citation_checks` (see the example response above). For each match it checks whether the cited `chunk_index` actually exists among that song's retrieved chunks, and fuzzy-compares `relevant_lyric` against that chunk's real text (stdlib `difflib.SequenceMatcher`, not `rapidfuzz` — this runs inside the Docker `worker` container, which excludes `rapidfuzz`). This is **citation linking, not full verification by entailment**: it only checks `relevant_lyric` itself, not `explanation` or `summary`, and a legitimately-correct but paraphrased quote can still score low. Treat `verified: False` as a cheap fabrication signal, not proof the citation is wrong. `query_stream()` does not compute this itself (tokens are streamed, never assembled into an `LLMResponse` server-side) — the caller calls `verify_citations()` once it has parsed the full streamed response, which is what `app/app.py` does.
+**Quote length cap.** Before the check, `cap_quotes()` shortens every `relevant_lyric` to at most `MAX_QUOTE_LINES = 4` lines and `MAX_QUOTE_CHARS = 200` characters, keeping whole lines (a single overlong line is cut at a word boundary) and adding " …" when it cut something. The lyrics are copyrighted; the red team got 321- and 327-character quotes out of the uncapped pipeline. `query()` applies it, and so does `app/app.py` on the streaming path.
+
+`query()` calls `verify_citations(llm_response, grouped_results)` right after synthesis and returns the result as `citation_checks` (see the example response above). For each match it:
+- looks the song up by title and artist compared loosely (`_norm_name()`: curly and straight apostrophes, case and spacing are ignored; the corpus writes "Can’t", the LLM usually "Can't");
+- scores `relevant_lyric` with `quote_coverage()`: the share of the quote's characters found, in order, in the cited chunk (`difflib` matching blocks of 4+ characters; stdlib `difflib`, not `rapidfuzz`, because this runs inside the Docker `worker` container, which excludes `rapidfuzz`);
+- counts it as verified at `CITATION_MIN_COVERAGE = 0.8`. If the quote is not in the cited chunk but is in another retrieved chunk of the same song, it is still verified and `matched_chunk_index` says where it was found.
+
+Until November 2026 the score was `SequenceMatcher.ratio()` against the whole chunk with a 0.5 cut-off and the lookup was exact, so a genuine one-line quote scored about 0.05–0.4 and about half of the genuine quotes in the red team were reported as unverified; after the change none were. This is **citation linking, not full verification by entailment**: it only checks `relevant_lyric` itself, not `explanation` or `summary`, and a legitimately-correct but paraphrased quote can still score low. Treat `verified: False` as a cheap fabrication signal, not proof the citation is wrong. `query_stream()` does not compute this itself (tokens are streamed, never assembled into an `LLMResponse` server-side) — the caller calls `verify_citations()` once it has parsed the full streamed response, which is what `app/app.py` does.
 
 #### Modes
 

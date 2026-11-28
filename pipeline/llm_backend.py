@@ -18,12 +18,16 @@ which imports LLMBackend.
 """
 
 import json
+import logging
 import os
 from typing import Generator
 
 import anthropic
 import requests
 from langfuse import get_client, observe
+from pydantic import ValidationError
+
+log = logging.getLogger(__name__)
 
 
 class LLMBackend:
@@ -86,7 +90,18 @@ class LLMBackend:
         )
         for block in response.content:
             if block.type == "tool_use":
-                result = LLMResponse.model_validate(block.input)
+                try:
+                    result = LLMResponse.model_validate(block.input)
+                except ValidationError as e:
+                    # A jailbreak can make the model return an incomplete object (for example
+                    # abstained=true with no "matches"). Abstain instead of crashing the query.
+                    log.warning("Incomplete structured response from the LLM, abstaining: %s", e)
+                    result = LLMResponse(
+                        matches=[], confidence="low",
+                        summary="I couldn't confidently identify a matching song.",
+                        abstained=True,
+                        abstain_reason="The language model returned an incomplete answer, so the system abstained.",
+                    )
                 break
 
         get_client().update_current_generation(

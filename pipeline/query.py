@@ -39,6 +39,8 @@ from pathlib import Path
 from typing import Generator, Literal
 
 import anthropic
+import unicodedata
+
 import faiss
 import numpy as np
 import requests
@@ -173,6 +175,72 @@ def build_context(grouped_results: list[dict]) -> str:
     return "\n".join(parts)
 
 
+# A quote counts as verified when at least this share of its characters appears, in order,
+# in the cited chunk (or in another retrieved chunk of the same song).
+CITATION_MIN_COVERAGE = 0.8
+
+# Longest quote returned to the user (the lyrics are copyrighted): whole lines are kept
+# up to both limits, and a single overlong line is cut at a word boundary.
+MAX_QUOTE_LINES = 4
+MAX_QUOTE_CHARS = 200
+
+_QUOTE_MARKS = (("\u2019", "'"), ("\u2018", "'"), ("`", "'"), ("\u00b4", "'"), ("\u201c", '"'), ("\u201d", '"'))
+
+
+def _norm_name(s: str | None) -> str:
+    """Titles and artists compared loosely: curly and straight apostrophes are the same, and so are case and spacing.
+
+    The corpus writes curly apostrophes (e.g. "Can\u2019t Knock the Hustle") while the LLM often
+    writes straight ones, so an exact (title, artist) lookup misses songs that were retrieved.
+    """
+    s = unicodedata.normalize("NFKC", s or "")
+    for a, b in _QUOTE_MARKS:
+        s = s.replace(a, b)
+    return " ".join(s.casefold().split())
+
+
+def quote_coverage(quote: str, text: str) -> float:
+    """Share of the quote's characters found, in order, in text (1.0 = the quote is a verbatim substring).
+
+    Replaces SequenceMatcher.ratio(), which compares the two strings as wholes: a genuine
+    one-line quote taken from a 1,000-character chunk scored about 0.05-0.4 and was reported
+    as unverified. Matching blocks shorter than 4 characters are ignored, so a quote made of
+    common letters scattered across the chunk does not count as found.
+    """
+    q, t = _norm_name(quote), _norm_name(text)
+    if not q:
+        return 0.0
+    blocks = difflib.SequenceMatcher(None, q, t, autojunk=False).get_matching_blocks()
+    return sum(b.size for b in blocks if b.size >= 4) / len(q)
+
+
+def cap_quote(text: str) -> str:
+    """Shorten a quoted lyric to at most MAX_QUOTE_LINES lines and MAX_QUOTE_CHARS characters."""
+    lines = [line.strip() for line in (text or "").strip().splitlines() if line.strip()]
+    kept, size = [], 0
+    for line in lines:
+        extra = len(line) + (1 if kept else 0)
+        if len(kept) == MAX_QUOTE_LINES or size + extra > MAX_QUOTE_CHARS:
+            break
+        kept.append(line)
+        size += extra
+    if not kept and lines:  # the first line alone is too long
+        cut = lines[0][:MAX_QUOTE_CHARS]
+        return (cut.rsplit(" ", 1)[0] if " " in cut else cut) + " \u2026"
+    return "\n".join(kept) + (" \u2026" if len(kept) < len(lines) else "")
+
+
+def cap_quotes(llm_response: "LLMResponse") -> "LLMResponse":
+    """Apply cap_quote() to every match, so no answer reproduces long stretches of a song."""
+    for match in llm_response.matches:
+        capped = cap_quote(match.relevant_lyric)
+        if capped != match.relevant_lyric:
+            log.info("Quote for '%s' shortened from %d to %d characters",
+                     match.title, len(match.relevant_lyric), len(capped))
+            match.relevant_lyric = capped
+    return llm_response
+
+
 def verify_citations(llm_response: "LLMResponse", grouped_results: list[dict]) -> list[dict]:
     """
     Best-effort check that each SongMatch's cited chunk_index actually exists
@@ -188,33 +256,37 @@ def verify_citations(llm_response: "LLMResponse", grouped_results: list[dict]) -
     score low here even when the citation is otherwise correct; treat this
     as a cheap fabrication signal, not proof of grounding.
 
-    Returns a list of {title, artist, chunk_index, match_score, verified} —
+    The song is looked up by title and artist compared loosely (_norm_name), and the quote is
+    scored with quote_coverage() against the cited chunk. If the quote is not in the cited
+    chunk but is in another retrieved chunk of the same song, it still counts as verified
+    (the quote is genuine; only the chunk pointer was wrong), and matched_chunk_index says
+    where it was found.
+
+    Returns a list of {title, artist, chunk_index, matched_chunk_index, match_score, verified},
     one entry per SongMatch in llm_response.matches, in the same order.
     """
-    # Index grouped_results by (title, artist) -> {chunk_index: text}
+    # Index grouped_results by (title, artist), compared loosely -> {chunk_index: text}
     chunks_by_song: dict[tuple[str, str], dict[int, str]] = {}
     for song in grouped_results:
-        key = (song["title"], song["artist"])
-        chunks_by_song[key] = {c["chunk_index"]: c["text"] for c in song["chunks"]}
+        key = (_norm_name(song["title"]), _norm_name(song["artist"]))
+        chunks_by_song.setdefault(key, {}).update({c["chunk_index"]: c["text"] for c in song["chunks"]})
 
     checks = []
     for match in llm_response.matches:
-        song_chunks = chunks_by_song.get((match.title, match.artist), {})
-        chunk_text = song_chunks.get(match.chunk_index)
-
-        if chunk_text is None:
-            # Cited chunk_index doesn't exist among this song's retrieved chunks
-            # (out of range, or the LLM invented one) — never raise, just flag it.
-            checks.append({
-                "title": match.title, "artist": match.artist,
-                "chunk_index": match.chunk_index, "match_score": 0.0, "verified": False,
-            })
-            continue
-
-        score = difflib.SequenceMatcher(None, match.relevant_lyric.lower(), chunk_text.lower()).ratio()
+        song_chunks = chunks_by_song.get((_norm_name(match.title), _norm_name(match.artist)), {})
+        # The cited chunk first, then the song's other retrieved chunks
+        best_idx, best = None, 0.0
+        for idx in sorted(song_chunks, key=lambda i: i != match.chunk_index):
+            score = quote_coverage(match.relevant_lyric, song_chunks[idx])
+            if score > best:
+                best_idx, best = idx, score
+            if best >= CITATION_MIN_COVERAGE and best_idx == match.chunk_index:
+                break  # found in the cited chunk itself
+        verified = best >= CITATION_MIN_COVERAGE
         checks.append({
-            "title": match.title, "artist": match.artist,
-            "chunk_index": match.chunk_index, "match_score": round(score, 3), "verified": score >= 0.5,
+            "title": match.title, "artist": match.artist, "chunk_index": match.chunk_index,
+            "matched_chunk_index": best_idx if verified else None,
+            "match_score": round(best, 3), "verified": verified,
         })
 
     for check in checks:
@@ -225,6 +297,18 @@ def verify_citations(llm_response: "LLMResponse", grouped_results: list[dict]) -
             )
 
     return checks
+
+
+def relevance_score(r: dict) -> float:
+    """The score the abstention gate compares with its threshold.
+
+    The cross-encoder score if reranking ran, otherwise the dense (FAISS cosine) score, which
+    every hybrid result also carries (0.0 for a chunk found only by BM25). The RRF score is
+    deliberately not used: it is rank-based, so the top result of any query, relevant or
+    not, gets about 1/61 to 2/61 (0.016 to 0.033 with k = 60). Gating on it made hybrid
+    search without reranking abstain on every query (0.033 < 0.3).
+    """
+    return r.get("cross_encoder_score", r["score"])
 
 
 def classify_retrieval_outcome(raw_results: list[dict], threshold: float) -> tuple[str, float]:
@@ -238,21 +322,17 @@ def classify_retrieval_outcome(raw_results: list[dict], threshold: float) -> tup
     the two into one generic refusal destroys the signal needed to fix
     the system, so they stay distinguishable in logs/traces.
 
-    Compares whichever score is most informative for the candidates at hand:
-    cross-encoder score if reranking ran, else RRF score, else raw FAISS
-    score — matching the same priority group_by_song() already uses to rank
-    songs. NOTE: these are different scales (cross-encoder logits are
-    unbounded, RRF scores are typically ~0.01-0.03, FAISS cosine is 0-1) —
-    `threshold` is only meaningful in the same scale as whichever of these
-    happens to be present, so a single shared threshold is a real
-    simplification, not a calibrated cutoff. See QueryPipeline's
-    abstain_score_threshold docstring.
+    Compares relevance_score(): the cross-encoder score if reranking ran, else
+    the dense FAISS cosine score (never the rank-based RRF score). NOTE: these
+    are still two different scales (cross-encoder logits are unbounded, FAISS
+    cosine is 0-1), so one shared threshold is a simplification, not a
+    calibrated cutoff. See QueryPipeline's abstain_score_threshold docstring.
 
     Returns (outcome, best_score).
     """
     if not raw_results:
         return "empty", 0.0
-    best = max(r.get("cross_encoder_score", r.get("rrf_score", r["score"])) for r in raw_results)
+    best = max(relevance_score(r) for r in raw_results)
     return ("sufficient" if best >= threshold else "low_relevance"), best
 
 
@@ -482,10 +562,13 @@ class QueryPipeline:
         return self._retriever.retrieve_bm25(query, top_k=top_k)
 
     def retrieve_hybrid(
-        self, query: str, top_k: int = 5, rrf_k: int = 60,
+        self, query: str, top_k: int = 5, rrf_k: int = 60, sparse_query: str | None = None,
     ) -> list[dict]:
-        """Hybrid retrieval: FAISS dense + BM25 sparse, merged with RRF."""
-        return self._retriever.retrieve_hybrid(query, top_k=top_k, rrf_k=rrf_k)
+        """Hybrid retrieval: FAISS dense + BM25 sparse, merged with RRF.
+
+        sparse_query (default: query) is the text BM25 searches with; see _retrieve_step.
+        """
+        return self._retriever.retrieve_hybrid(query, top_k=top_k, rrf_k=rrf_k, sparse_query=sparse_query)
 
     def group_by_song(self, results: list[dict]) -> list[dict]:
         """
@@ -495,7 +578,7 @@ class QueryPipeline:
         """
         groups = defaultdict(lambda: {
             "title": "", "artist": "", "album": None,
-            "release_date": None, "best_score": 0.0, "chunks": [],
+            "release_date": None, "best_score": float("-inf"), "chunks": [],
         })
 
         for r in results:
@@ -573,7 +656,10 @@ class QueryPipeline:
 
         if use_hybrid and self.bm25 is not None:
             log.info("Hybrid retrieval (FAISS + BM25 with RRF)...")
-            raw_results = self.retrieve_hybrid(retrieval_query, top_k=fetch_k, rrf_k=rrf_k)
+            # With HyDE, only the dense side searches with the hypothetical lyric. BM25 keeps
+            # the user's own words: it matches exact keywords, and an invented lyric replaces
+            # them (an exact Easy On Me lyric was not even among the candidates otherwise).
+            raw_results = self.retrieve_hybrid(retrieval_query, top_k=fetch_k, rrf_k=rrf_k, sparse_query=query)
         else:
             raw_results = self.retrieve(retrieval_query, top_k=fetch_k)
 
@@ -706,6 +792,7 @@ class QueryPipeline:
             # Best-effort check that each match's chunk_index citation is real and its
             # relevant_lyric plausibly matches that chunk's actual text (see verify_citations
             # docstring — a fabrication signal, not proof of grounding).
+            llm_response = cap_quotes(llm_response)  # short quotes only (copyright)
             citation_checks = verify_citations(llm_response, grouped)
 
             lf.set_current_trace_io(

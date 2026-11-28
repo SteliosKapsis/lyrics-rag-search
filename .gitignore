@@ -31,3 +31,5 @@ Instructions/
 checkpoints/
 
 examples/
+# test caches
+.pytest_cache/

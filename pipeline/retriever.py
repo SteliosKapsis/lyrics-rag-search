@@ -116,7 +116,7 @@ class Retriever:
 
     @observe(name="hybrid-fusion")
     def retrieve_hybrid(
-        self, query: str, top_k: int = 5, rrf_k: int = 60,
+        self, query: str, top_k: int = 5, rrf_k: int = 60, sparse_query: str | None = None,
     ) -> list[dict]:
         """
         Hybrid retrieval: FAISS dense + BM25 sparse, merged with
@@ -132,12 +132,15 @@ class Retriever:
           lyric recall like "never gonna give you up"
         - Combining them covers both query types without needing to know
           which type the user is issuing.
+
+        sparse_query: the text BM25 searches with (default: query). With HyDE the
+        dense side gets the hypothetical lyric and BM25 the user's own words.
         """
         fetch_k = top_k * 3
 
         # Get ranked lists from both methods
         dense_results = self.retrieve(query, top_k=fetch_k)
-        sparse_results = self.retrieve_bm25(query, top_k=fetch_k)
+        sparse_results = self.retrieve_bm25(sparse_query or query, top_k=fetch_k)
 
         # Build RRF scores keyed by metadata index
         # We need a unique identifier — use (title, artist, chunk_index)
@@ -172,7 +175,7 @@ class Retriever:
             results.append(entry)
 
         get_client().update_current_span(
-            input={"query": query, "top_k": top_k, "rrf_k": rrf_k},
+            input={"query": query, "sparse_query": sparse_query or query, "top_k": top_k, "rrf_k": rrf_k},
             output=[{"title": r["title"], "artist": r["artist"], "chunk_index": r["chunk_index"],
                      "rrf_score": r["rrf_score"]} for r in results],
         )

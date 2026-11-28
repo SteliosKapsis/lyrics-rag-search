@@ -78,7 +78,7 @@ Loads FAISS index, metadata JSON, and BM25 index on initialization. Cross-encode
 
 **Retrieval-gated abstention:** `query()` and `query_stream()` call `classify_retrieval_outcome(raw_results, self.abstain_score_threshold)` after retrieval/reranking. If the outcome is `"empty"` (nothing retrieved) or `"low_relevance"` (best score below `abstain_score_threshold`), the LLM is never called — an `LLMResponse(abstained=True, matches=[], abstain_reason=...)` is constructed directly, which is the cheapest and safest option (zero chance of the LLM fabricating a match on unpromising input). Only when the outcome is `"sufficient"` does synthesis actually run. This distinguishes a *retrieval* failure (nothing found) from a *coverage* failure (found something, but it's not a good match) in both logs and Langfuse trace metadata, rather than collapsing both into one generic outcome.
 
-`abstain_score_threshold` is a genuine **placeholder value (0.3)**, not tuned against real data — real tuning requires running the golden set's unanswerable-question subset through the pipeline and sweeping the threshold against the resulting abstention rate, which has not been done. It also compares across a metric that changes shape depending on whether reranking ran (`cross_encoder_score` — an unbounded cross-encoder logit — takes priority over `rrf_score`, which takes priority over the raw FAISS cosine `score`), so a single shared threshold is a simplification, not a calibrated cutoff per metric.
+`abstain_score_threshold` is a genuine **placeholder value (0.3)**, not tuned against real data — real tuning requires running the golden set's unanswerable-question subset through the pipeline and sweeping the threshold against the resulting abstention rate, which has not been done. It also compares a score whose scale depends on whether reranking ran (an unbounded cross-encoder logit when it did, the FAISS cosine `score` otherwise; never the rank-based `rrf_score`, see `classify_retrieval_outcome`), so a single shared threshold is a simplification, not a calibrated cutoff per metric.
 
 ---
 
@@ -179,11 +179,29 @@ Best-effort check that each `SongMatch.chunk_index` in a parsed `LLMResponse` ac
 def verify_citations(llm_response: LLMResponse, grouped_results: list[dict]) -> list[dict]
 ```
 
-Returns one `{title, artist, chunk_index, match_score, verified}` dict per `SongMatch` in `llm_response.matches`, same order. `match_score` is a `difflib.SequenceMatcher` ratio (0–1) between `relevant_lyric` and the cited chunk's text — deliberately stdlib `difflib`, not `rapidfuzz`, since this runs inside `query()`/`query_stream()`'s call path in the `worker` Docker container, and `rapidfuzz` is excluded from `requirements-docker.txt`. `verified = match_score >= 0.5`.
+Returns one `{title, artist, chunk_index, matched_chunk_index, match_score, verified}` dict per `SongMatch` in `llm_response.matches`, same order.
+
+- The song is looked up by `(title, artist)` compared loosely with `_norm_name()` (NFKC, curly → straight apostrophes and quotes, case-folded, spaces collapsed), so "Can't Knock the Hustle" finds the corpus's "Can’t Knock the Hustle".
+- `match_score` is `quote_coverage(relevant_lyric, chunk_text)` (0–1): the share of the quote's characters found, in order, in the chunk, counting only `difflib` matching blocks of 4+ characters. Deliberately stdlib `difflib`, not `rapidfuzz`, since this runs inside `query()`/`query_stream()`'s call path in the `worker` Docker container, and `rapidfuzz` is excluded from `requirements-docker.txt`.
+- The cited chunk is tried first, then the song's other retrieved chunks. `verified = match_score >= CITATION_MIN_COVERAGE` (0.8). `matched_chunk_index` is the chunk where the quote was found (it differs from `chunk_index` when the LLM cited the wrong chunk of the right song), or `None` when unverified.
+
+Before November 2026 `match_score` was `SequenceMatcher.ratio()` against the whole cited chunk with `verified = match_score >= 0.5`, and the lookup was exact. A genuine one-line quote from a 1,000-character chunk scored about 0.05–0.4, so about half of the genuine quotes were reported as unverified (see [red_team.md](red_team.md)).
 
 **This is citation *linking*, not citation *verification* by entailment** — it only checks `relevant_lyric` against its cited chunk, not the rest of the response (`summary`, `explanation`). A legitimately-correct citation can still score low here if the LLM paraphrased instead of quoting; treat `verified: False` as a cheap fabrication *signal*, not proof that the citation is wrong. Full claim-decomposition + entailment checking against every field is a larger, separate roadmap item (`Instructions/08-roadmap-open-questions.md`), not what this function does.
 
-A `chunk_index` that doesn't exist among the song's retrieved chunks (out of range, or invented by the LLM) is flagged `verified: False` with `match_score: 0.0` — never raises.
+A song that was not retrieved, or a quote that appears in none of its retrieved chunks, is flagged `verified: False` (with `match_score: 0.0` if the song has no retrieved chunks) — never raises.
+
+---
+
+#### `quote_coverage`, `cap_quote`, `cap_quotes`
+
+```python
+def quote_coverage(quote: str, text: str) -> float
+def cap_quote(text: str) -> str
+def cap_quotes(llm_response: LLMResponse) -> LLMResponse
+```
+
+`quote_coverage` is the score `verify_citations()` uses (see above). `cap_quote` shortens a quoted lyric to at most `MAX_QUOTE_LINES` (4) lines and `MAX_QUOTE_CHARS` (200) characters, keeping whole lines, cutting a single overlong line at a word boundary and appending " …" when anything was cut. `cap_quotes` applies it to every match in place and returns the response; `query()` calls it before `verify_citations()`, and `app/app.py` calls it on the streaming path.
 
 ---
 
@@ -193,7 +211,7 @@ A `chunk_index` that doesn't exist among the song's retrieved chunks (out of ran
 def classify_retrieval_outcome(raw_results: list[dict], threshold: float) -> tuple[str, float]
 ```
 
-Returns `("empty", 0.0)` if `raw_results` is empty, `("low_relevance", best_score)` if the best score is below `threshold`, or `("sufficient", best_score)` otherwise. `best_score` is `cross_encoder_score` if present, else `rrf_score`, else raw FAISS `score` — same priority `group_by_song()` uses. Used by `QueryPipeline.query()`/`query_stream()` to decide whether to skip the LLM and abstain — see `QueryPipeline.__init__`'s "Retrieval-gated abstention" section above.
+Returns `("empty", 0.0)` if `raw_results` is empty, `("low_relevance", best_score)` if the best score is below `threshold`, or `("sufficient", best_score)` otherwise. `best_score` is the maximum of `relevance_score(r)`: `cross_encoder_score` if present, else the raw FAISS cosine `score` (which hybrid results also carry; 0.0 for a BM25-only chunk). The rank-based `rrf_score` is deliberately not used: it is at most 2/61 ≈ 0.033 for any query, so gating on it made hybrid search without reranking always abstain (fixed November 2026). Used by `QueryPipeline.query()`/`query_stream()` to decide whether to skip the LLM and abstain — see `QueryPipeline.__init__`'s "Retrieval-gated abstention" section above.
 
 ---
 
@@ -226,10 +244,10 @@ Returns chunk dicts with `bm25_score` field added. Returns empty list if BM25 in
 RRF-fused dense + sparse retrieval. Traced as its own span (`hybrid-fusion`) — since it calls `retrieve()` and `retrieve_bm25()` internally, those become its child spans automatically (Langfuse nests based on actual call structure).
 
 ```python
-def retrieve_hybrid(query: str, top_k: int = 5, rrf_k: int = 60) -> list[dict]
+def retrieve_hybrid(query: str, top_k: int = 5, rrf_k: int = 60, sparse_query: str | None = None) -> list[dict]
 ```
 
-Returns chunk dicts with `score`, `bm25_score`, and `rrf_score` fields added.
+Returns chunk dicts with `score`, `bm25_score`, and `rrf_score` fields added. `sparse_query` (default: `query`) is the text BM25 searches with. With HyDE, `_retrieve_step()` passes the hypothesis as `query` (dense side) and the user's own query as `sparse_query`.
 
 ---
 
@@ -241,7 +259,7 @@ Groups a flat list of chunks into per-song aggregates.
 def group_by_song(results: list[dict]) -> list[dict]
 ```
 
-Returns song group dicts sorted by `best_score` descending.
+Returns song group dicts sorted by `best_score` descending. `best_score` starts from −∞, so a song whose chunks all have negative cross-encoder scores keeps its real (negative) score.
 
 ---
 
