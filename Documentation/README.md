@@ -24,6 +24,7 @@ Read these as needed once you know the overall shape from step 1.
 | [`worker_rabbitmq.md`](worker_rabbitmq.md) | The RabbitMQ worker / RPC pattern used in Docker deployment | `worker/worker.py` |
 | [`phase_7_deployment.md`](phase_7_deployment.md) | Docker Compose setup, volumes, prerequisites, rebuild/restart flow | `Dockerfile`, `docker-compose.yml` |
 | [`phase_6_evaluation.md`](phase_6_evaluation.md) | Evaluation methodology: the golden set, metrics, all 14 experiments | `notebooks/evaluation.ipynb` |
+| [`red_team.md`](red_team.md) | Adversarial testing with promptfoo: 33 targeted + 168 generated attacks, the six bugs found, the fixes and the before/after results | `redteam/`, `tests/test_redteam_fixes.py` |
 
 ## 3. Reference / lookup
 
