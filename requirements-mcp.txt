@@ -1,0 +1,4 @@
+# MCP server (mcp_server/). Install on top of requirements.txt:
+#   .venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
+# mcp 2.x renamed FastMCP to MCPServer; the server is written for the 2.x API.
+mcp>=2.3,<3

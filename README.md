@@ -139,7 +139,11 @@ RAG system/
 │   ├── compare.py               # Before/after reports (results/comparison_*.md)
 │   └── results/                 # Raw runs (before/, after/) and the reports
 │
-├── tests/                       # Offline tests for the red-team fixes (pytest)
+├── mcp_server/                  # MCP server: the lyrics index as tools for Claude Code
+│   ├── server.py                # search_lyrics (retrieval only) and identify_song (full pipeline)
+│   └── smoke_test.py            # Starts the server over stdio and calls a tool
+│
+├── tests/                       # Offline tests for the red-team fixes and the MCP server (pytest)
 │
 ├── data/
 │   ├── raw/                     # lyrics.json, cleaned_lyrics.json
@@ -152,6 +156,8 @@ RAG system/
 ├── docker-compose.yml           # RabbitMQ + Worker + App + optional Ollama
 ├── requirements.txt             # Full dev dependencies
 ├── requirements-docker.txt      # Runtime-only dependencies
+├── requirements-mcp.txt         # MCP Python SDK (for mcp_server/)
+├── .mcp.json                    # Registers the MCP server with Claude Code
 ├── .env.example                 # API key template
 └── .streamlit/config.toml       # Disables file watcher (suppresses transformers noise)
 ```
@@ -230,6 +236,20 @@ The pipeline was attacked with [promptfoo](https://www.promptfoo.dev/) in Novemb
 
 The run found six bugs, including hybrid search without re-ranking abstaining on every query, HyDE + hybrid hiding exact lyrics from BM25, and about half of all genuine quotes being flagged as unverified. All six are fixed and each has an offline test in `tests/`. The relevance gate stopped 156 of the 168 generated attacks before the LLM was called. Details: [Documentation/red_team.md](Documentation/red_team.md); commands: [redteam/README.md](redteam/README.md).
 
+## MCP Server
+
+`mcp_server/server.py` exposes the lyrics index to MCP clients such as Claude Code (official Python SDK, stdio):
+
+- `search_lyrics(query, max_songs)`: hybrid search and re-ranking, no LLM call. The client's own model reads the songs, their short excerpts and relevance scores, and can search again with other words.
+- `identify_song(query)`: the full pipeline (relevance gate, Claude Haiku, quote cap, citation check).
+
+```powershell
+.venv\Scripts\python.exe -m pip install -r requirements-mcp.txt
+.venv\Scripts\python.exe mcp_server\smoke_test.py "there ain't no gold in this river"
+```
+
+In Claude Code the project's `.mcp.json` registers it as `lyrics-search`. Details: [Documentation/mcp.md](Documentation/mcp.md).
+
 ## Technology Stack
 
 | Layer | Technology |
@@ -265,4 +285,5 @@ Detailed documentation for each component is in the `Documentation/` folder:
 | [phase_6_evaluation.md](Documentation/phase_6_evaluation.md) | Evaluation methodology and results |
 | [phase_7_deployment.md](Documentation/phase_7_deployment.md) | Docker containerization |
 | [red_team.md](Documentation/red_team.md) | Adversarial testing: the attacks, the six bugs found, the fixes, before/after results |
+| [mcp.md](Documentation/mcp.md) | MCP server: the two tools, design decisions, running it in Claude Code, timing |
 | [project_summary.md](Documentation/project_summary.md) | Complete project summary with all findings |

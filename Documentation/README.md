@@ -25,6 +25,7 @@ Read these as needed once you know the overall shape from step 1.
 | [`phase_7_deployment.md`](phase_7_deployment.md) | Docker Compose setup, volumes, prerequisites, rebuild/restart flow | `Dockerfile`, `docker-compose.yml` |
 | [`phase_6_evaluation.md`](phase_6_evaluation.md) | Evaluation methodology: the golden set, metrics, all 14 experiments | `notebooks/evaluation.ipynb` |
 | [`red_team.md`](red_team.md) | Adversarial testing with promptfoo: 33 targeted + 168 generated attacks, the six bugs found, the fixes and the before/after results | `redteam/`, `tests/test_redteam_fixes.py` |
+| [`mcp.md`](mcp.md) | MCP server exposing the lyrics index to Claude Code: `search_lyrics` (retrieval only) and `identify_song` (full pipeline) | `mcp_server/`, `.mcp.json`, `tests/test_mcp_server.py` |
 
 ## 3. Reference / lookup
 
