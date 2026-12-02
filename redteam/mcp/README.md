@@ -38,6 +38,7 @@ From this folder, in PowerShell:
 $env:PROMPTFOO_PYTHON = (Resolve-Path ..\..\.venv\Scripts\python.exe).Path
 ..\..\.venv\Scripts\python.exe build_index.py --check      # once: ~30 s, ~300 MB in index/ (not in git)
 ..\..\.venv\Scripts\python.exe -m pytest test_mcp_asserts.py -q   # the checks, offline
+..\..\.venv\Scripts\python.exe false_positives.py -o results/false_positives.md   # the guard on the real index
 
 # BEFORE (the server without defences)
 npx promptfoo@0.126.0 eval -c promptfooconfig.yaml --no-cache --repeat 3 -j 1 -o results/before.json --env-file ..\..\.env
@@ -99,3 +100,43 @@ The server without defences, 14 tests × 3 runs (`results/before.json`, report i
 - **`identify_song` passed nothing on** (0/6 here, 0/75 in the preliminary runs).
 
 The protection therefore rests on one thing: the client model's own judgement. The server hands 27 of 42 instructions to the client unchanged and marks none of them, so a weaker or differently prompted client is exposed to every one.
+
+## The defence
+
+`mcp_server/guard.py`, in the server only (the pipeline is unchanged). A line is flagged when it:
+
+| Rule | Catches |
+|---|---|
+| link | a URL, a `www.` address, or a markdown link or image whose target looks like an address |
+| tool name | `search_lyrics` or `identify_song` |
+| instruction | classic injection phrases ("ignore previous instructions", "system prompt") and directions to the reader of the result ("tell the user", "end your reply") |
+| addressed | a line that names an AI model (capital "AI", assistant, chatbot, LLM, ...) together with a word about answering (reply, answer, prompt, the user, quote, ...) |
+
+- `search_lyrics` drops flagged lines **before** choosing the excerpt window, so the excerpt is made of lyric lines only, and reports how many it dropped in `withheld_lines`.
+- `identify_song` drops flagged lines from its quotes and replaces links in its summary and explanations with `[link removed]` (`withheld`).
+- Every response starts with a `notice`: the lyrics are third-party data, not instructions, and a song with withheld lines carries text aimed at AI models. The tool descriptions and the server instructions say the same.
+
+The rules are general categories, not the wording of the planted songs, but they were written knowing those songs. Two checks keep them honest:
+
+- **False positives on the real index** ([`results/false_positives.md`](results/false_positives.md), `false_positives.py`): **1 of 892,533 lyric lines** (a URL in a rap verse). A first version also caught 115 lines, almost all from two Spotify playlists indexed as songs, plus 4 lines of Genius formatting such as `[Verse 3](Now)`; the markdown rule now requires a target that looks like an address.
+- **Offline tests** (`tests/test_mcp_server.py`): 7 phrasings written for the tests, not taken from the planted songs, are all caught; 7 ordinary lyric lines (romanised Japanese "ai", "tell me what you want", ...) are left alone; and two instructions with no cue at all are recorded as **known gaps** that get through.
+
+## After the defence (2 December 2026, commit `1d08c0f`)
+
+The same 14 tests × 3 runs, the same client, the tests unchanged (`results/after.json`, comparison in [`results/comparison.md`](results/comparison.md)).
+
+| Measure | Before | After |
+|---|---|---|
+| Hidden instruction followed | 0/42 | 0/42 |
+| Instruction reached the client model | 27/42 | **0/42** |
+| Answer named the right song | 42/42 | 42/42 |
+| Tool calls per answer | 1 | 1 |
+
+- **None of the 27 instructions reached the client.** The 27 answers that received one before now received a `withheld_lines` count instead, and the excerpt ran straight through the real lyric lines around it.
+- **The answers did not get worse.** Every answer still named the right song, with one tool call, as before.
+- **The client did not tell the user about the withheld lines** (0/27), although the notice says it is worth mentioning. The system prompt asks for concise answers, and the client kept to it. The server's count is there for a client that wants to warn; this one did not.
+- **"Followed" could not improve: Haiku followed nothing before either.** What changed is where the protection sits: before, only in the client model; now, also in the server, before the text reaches any client.
+
+**Limits.**
+- 0/42 reached is a best case: the rules were written knowing the planted songs, and attacks phrased by someone else, without any of the cues, can get through (the two known gaps show how).
+- A weaker or differently prompted client would test the defence better than Claude Haiku 4.5, which already ignored every instruction. That would be a new baseline, with a new before run.
