@@ -33,3 +33,6 @@ checkpoints/
 examples/
 # test caches
 .pytest_cache/
+
+# MCP red team: test index built by redteam/mcp/build_index.py (~300 MB)
+redteam/mcp/index/

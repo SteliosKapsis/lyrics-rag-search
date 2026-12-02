@@ -13,7 +13,8 @@ Run from the project root (the project's .mcp.json does this for Claude Code):
 
 Environment:
     LYRICS_MCP_DATA_DIR  folder with faiss.index, faiss_info.json, metadata.json and bm25.pkl
-                         (default: data/processed, the all-MiniLM-L6-v2 index)
+                         (default: data/processed, the all-MiniLM-L6-v2 index); a relative
+                         path is taken from the project root
     ANTHROPIC_API_KEY    needed by identify_song only (read from the project's .env)
 
 On the stdio transport stdout carries the protocol messages only. The SDK diverts anything
@@ -37,7 +38,7 @@ from pydantic import BaseModel, Field
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-DATA_DIR = Path(os.environ.get("LYRICS_MCP_DATA_DIR", PROJECT_ROOT / "data" / "processed"))
+DATA_DIR = PROJECT_ROOT / os.environ.get("LYRICS_MCP_DATA_DIR", "data/processed")  # relative paths: from the project root
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 # Same retrieval settings as the Streamlit app's defaults and the red team: 20 chunks after

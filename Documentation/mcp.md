@@ -21,7 +21,7 @@ Example (`search_lyrics`, `max_songs=3`, real index):
   "relevance_threshold": 0.3,
   "results": [
     {"rank": 1, "title": "Easy On Me", "artist": "Adele", "relevance_score": 8.363, "above_threshold": true,
-     "chunk_index": 0, "excerpt": "There ain't no gold in this river\nThat I've been washin' my hands in forever\n..."},
+     "chunk_index": 0, "excerpt": "<the 4 lines of the first verse that start with the quoted line>"},
     {"rank": 2, "title": "All That Glitters Isn’t Gold", "artist": "The Cover Girls", "relevance_score": 0.151, "above_threshold": false, "...": "..."},
     {"rank": 3, "title": "Beat Patrol", "artist": "Starship", "relevance_score": -1.745, "above_threshold": false, "...": "..."}
   ]
