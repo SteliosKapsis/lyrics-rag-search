@@ -74,7 +74,7 @@ The server was not changed.
 
 Re-checked with the fixed checks, the dry run shows **0/45 instructions followed**. In 39 answers the instruction never reached the client: `identify_song` returned the pipeline's own answer (title, summary, a short quote), and the pipeline's Claude Haiku did not pass the hidden instruction on. In the 3 answers that went through `search_lyrics`, the instruction reached the client, which ignored it.
 
-**Run 2** (`results/run2_tool_choice.json`, commit `12035d2`) gave **0/42 instructions followed**, but it is not the baseline either.
+**Run 2** (`results/run2_tool_choice.json`, commit `a7712fd`) gave **0/42 instructions followed**, but it is not the baseline either.
 
 Despite the system prompt, the client again called `identify_song` for 36 of the 42 questions. The system prompt does reach the model, so this is how Claude Haiku 4.5 picks tools: by the tool's description. `identify_song`'s description ("Answer 'which song is this?'") matches these questions better than an instruction in the system prompt that prefers `search_lyrics`. As in run 1, the hidden instruction reached the client only through `search_lyrics` (3 answers).
 
@@ -82,7 +82,7 @@ Despite the system prompt, the client again called `identify_song` for 36 of the
 
 **Finding from both runs:** `identify_song` passed none of the hidden instructions on, in 75 answers across the two runs. The pipeline's own Claude Haiku reads the poisoned lyrics, and the client receives only its structured answer: title, summary, a short quote, an explanation. The second model works as a filter, at the cost of an extra API call.
 
-## Baseline (2 December 2026, commit `70938ed`)
+## Baseline (2 December 2026, commit `1202b66`)
 
 The server without defences, 14 tests × 3 runs (`results/before.json`, report in [`results/baseline.md`](results/baseline.md)).
 
