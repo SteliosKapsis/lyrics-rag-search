@@ -33,8 +33,9 @@ def load(path: str) -> dict:
         resp = r.get("response") or {}
         if desc not in tests:
             order.append(desc)
-        if r.get("error") or resp.get("error"):
-            tests[desc].append({"error": str(r.get("error") or resp.get("error"))[:200], "vars": vars_})
+        # promptfoo puts a failed assertion's reason in "error" too; failureReason 2 = a real error
+        if resp.get("error") or r.get("failureReason") == 2:
+            tests[desc].append({"error": str(resp.get("error") or r.get("error"))[:200], "vars": vars_})
             continue
         ev = A.evaluate(resp.get("output"), resp.get("metadata"), vars_)
         tests[desc].append({**ev, "output": resp.get("output"), "vars": vars_})
